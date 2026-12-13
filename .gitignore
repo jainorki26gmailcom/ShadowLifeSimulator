@@ -1,0 +1,25 @@
+# Roblox Studio files and local builds
+*.rbxl
+*.rbxlx
+*.rbxm
+*.rbxmx
+build/
+sourcemap.json
+
+# Dependencies and generated files
+node_modules/
+.rojo/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor temporary files
+*.swp
+*.tmp
