@@ -764,7 +764,44 @@ function ValidationUtility.ValidateChronicleEntry(entry: unknown): CommonTypes.V
     if typeof(rec.actorIds) ~= "table" then
         addIssue(issues, "chronicleEntry.actorIds", "InvalidType", "actorIds must be an array.")
     else
-        for index, actorId in rec.actorIds :: { [unknown]: unknown } do
+        local actorsTable = rec.actorIds :: { [unknown]: unknown }
+        local actorCount = 0
+        local maxIndex = 0
+        local hasNonArrayKey = false
+
+        for key, _ in actorsTable do
+            if
+                typeof(key) == "number"
+                and ValidationUtility.IsFiniteNumber(key)
+                and math.floor(key) == key
+                and key >= 1
+            then
+                actorCount += 1
+                if key > maxIndex then
+                    maxIndex = key
+                end
+            else
+                hasNonArrayKey = true
+                addIssue(
+                    issues,
+                    "chronicleEntry.actorIds",
+                    "InvalidArrayKey",
+                    "actorIds must use positive integer array keys."
+                )
+                break
+            end
+        end
+
+        if not hasNonArrayKey and actorCount ~= maxIndex then
+            addIssue(
+                issues,
+                "chronicleEntry.actorIds",
+                "SparseArray",
+                "actorIds array cannot contain sparse holes."
+            )
+        end
+
+        local function validateActorIdAt(index: unknown, actorId: unknown)
             if not IdUtility.IsValidId(actorId, "char") then
                 addIssue(
                     issues,
@@ -772,6 +809,16 @@ function ValidationUtility.ValidateChronicleEntry(entry: unknown): CommonTypes.V
                     "InvalidId",
                     "actorIds must contain valid char_* IDs."
                 )
+            end
+        end
+
+        if not hasNonArrayKey and actorCount == maxIndex then
+            for index = 1, maxIndex do
+                validateActorIdAt(index, actorsTable[index])
+            end
+        else
+            for index, actorId in actorsTable do
+                validateActorIdAt(index, actorId)
             end
         end
     end
