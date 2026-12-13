@@ -22,8 +22,24 @@ local PersistenceConfig = require(Database:WaitForChild("PersistenceConfig"))
 local PersistenceTypes = require(ServerTypes:WaitForChild("PersistenceTypes"))
 
 local POSITIVE_CANONICAL_DIGITS_PATTERN = "^[1-9][0-9]*$"
+local MAX_SAFE_INTEGER = 9007199254740991
+local MAX_SAFE_INTEGER_DIGITS = "9007199254740991"
+local MAX_SAFE_INTEGER_DIGIT_LENGTH = #MAX_SAFE_INTEGER_DIGITS
+local SAFE_INTEGER_RANGE_ERROR =
+    "UserId exceeds maximum exact safe integer range (<= 9007199254740991)."
 
 local StorageKeyUtility = {}
+StorageKeyUtility.MAX_SAFE_INTEGER = MAX_SAFE_INTEGER
+
+local function isCanonicalDigitsWithinSafeInteger(digits: string): boolean
+    if #digits < MAX_SAFE_INTEGER_DIGIT_LENGTH then
+        return true
+    end
+    if #digits > MAX_SAFE_INTEGER_DIGIT_LENGTH then
+        return false
+    end
+    return digits <= MAX_SAFE_INTEGER_DIGITS
+end
 
 --- Returns the configured player DataStore key prefix.
 function StorageKeyUtility.GetPrefix(): string
@@ -67,10 +83,16 @@ function StorageKeyUtility.ValidateUserId(userId: unknown): (boolean, string?)
     if numericUserId < 1 then
         return false, "UserId must be a positive integer (>= 1)."
     end
+    if numericUserId > MAX_SAFE_INTEGER then
+        return false, SAFE_INTEGER_RANGE_ERROR
+    end
 
     local digits = string.format("%.0f", numericUserId)
     if string.match(digits, POSITIVE_CANONICAL_DIGITS_PATTERN) == nil then
         return false, "UserId cannot be formatted as canonical positive digits."
+    end
+    if not isCanonicalDigitsWithinSafeInteger(digits) then
+        return false, SAFE_INTEGER_RANGE_ERROR
     end
 
     local totalLength = #PersistenceConfig.KEY_PREFIX + #digits
@@ -126,6 +148,9 @@ function StorageKeyUtility.ValidatePlayerKey(key: unknown): (boolean, string?)
     local suffix = string.sub(keyStr, #prefix + 1)
     if string.match(suffix, POSITIVE_CANONICAL_DIGITS_PATTERN) == nil then
         return false, "Player DataStore key suffix must be canonical positive integer digits."
+    end
+    if not isCanonicalDigitsWithinSafeInteger(suffix) then
+        return false, SAFE_INTEGER_RANGE_ERROR
     end
 
     local parsedUserId = tonumber(suffix)

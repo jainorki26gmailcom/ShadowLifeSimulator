@@ -401,12 +401,7 @@ function MockDataStoreAdapter.new(
             end
 
             if transformResult == nil then
-                if injectedFailure ~= nil then
-                    local injectedErr = injectedFailure.errorMessage
-                        or "MockDataStore injected failure."
-                    recordOperation("UpdateAsync", key, false, false, injectedErr)
-                    return false, nil, nil, injectedErr
-                end
+                -- No commit occurred, so an AfterCommit injected failure does not apply.
                 recordOperation("UpdateAsync", key, true, false, nil)
                 return true, nil, nil, nil
             end
