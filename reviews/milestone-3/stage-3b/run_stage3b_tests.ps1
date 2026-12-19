@@ -1,8 +1,32 @@
+param(
+    [string]$RepoRoot,
+    [string]$OutputBundlePath,
+    [switch]$BundleOnly
+)
+
 $ErrorActionPreference = "Stop"
 
-$repoRoot = "c:\Projects\ShadowLifeSimulator"
-$scratchDir = "C:\Users\kamal\.gemini\antigravity\brain\7c73d37b-7f97-44df-bc3e-cf1ea6b49db8\scratch"
-$bundlePath = Join-Path $scratchDir "stage3b_bundle.luau"
+if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
+    $candidateFromScript = $null
+    if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+        $resolved = Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..\..") -ErrorAction SilentlyContinue
+        if ($null -ne $resolved -and (Test-Path -LiteralPath (Join-Path $resolved.Path "default.project.json"))) {
+            $candidateFromScript = $resolved.Path
+        }
+    }
+    if ($null -ne $candidateFromScript) {
+        $RepoRoot = $candidateFromScript
+    } elseif (Test-Path -LiteralPath (Join-Path (Get-Location).Path "default.project.json")) {
+        $RepoRoot = (Get-Location).Path
+    } else {
+        throw "Could not determine repository root. Pass -RepoRoot pointing to ShadowLifeSimulator."
+    }
+}
+
+$RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$scratchDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ShadowLifeSimulator_Stage3B_" + [System.Guid]::NewGuid().ToString("N"))
+$tempBundlePath = Join-Path $scratchDir "stage3b_bundle.luau"
 
 $modules = @(
     @{ Id = "ReplicatedStorage.Shared.Constants.SchemaConstants"; Path = "src/ReplicatedStorage/Shared/Constants/SchemaConstants.luau" },
@@ -131,8 +155,12 @@ end
 [void]$sb.AppendLine($preamble)
 
 foreach ($m in $modules) {
-    $fullPath = Join-Path $repoRoot $m.Path
-    $content = Get-Content -Raw -Path $fullPath
+    $relPath = $m.Path -replace '/', [System.IO.Path]::DirectorySeparatorChar
+    $fullPath = Join-Path $RepoRoot $relPath
+    if (-not (Test-Path -LiteralPath $fullPath)) {
+        throw "Missing required module file: $fullPath"
+    }
+    $content = [System.IO.File]::ReadAllText($fullPath, $utf8NoBom)
     [void]$sb.AppendLine("__modules[`"$($m.Id)`"] = function(script, require, game)")
     [void]$sb.AppendLine($content)
     [void]$sb.AppendLine("end")
@@ -472,6 +500,8 @@ runTest("SMR-04 Production rejects malformed schema versions and non-table envel
 
     local nilRes = SaveMigrationRunner.MigrateEnvelopeIfNeeded(nil)
     assert(not nilRes.success and nilRes.status == "CorruptData" and nilRes.envelope == nil)
+    assert(hasIssueCode(nilRes, "InvalidType"))
+    assert(typeof(nilRes.errorMessage) == "string" and #nilRes.errorMessage > 0)
 end)
 
 runTest("SMR-05 Production MigrateEnvelopeIfNeeded rejects invalid v1 envelope via post-validation", function()
@@ -545,6 +575,13 @@ end)
 runTest("SMR-09 Input immutability on success and mid-chain failure", function()
     local env = makeValidV1Envelope()
     local snapshot = DeepCopyUtility.DeepCopy(env)
+    local okRes = SaveMigrationRunner.MigrateWithRegistry(env, makeV1ToV3Registry(), 3, 1, makeV3Validator())
+    assert(okRes.success and okRes.status == "Migrated" and okRes.envelope ~= nil)
+    assert(deepEqual(env, snapshot))
+    okRes.envelope.currentYear = 555
+    okRes.envelope.characters.char_child1.fullName = "ChangedAfterSuccess"
+    assert(deepEqual(env, snapshot))
+
     local failingRegistry = {
         [1] = function(working)
             working.currentYear = 999
@@ -587,6 +624,8 @@ runTest("SMR-10 Stepwise isolation prevents cross-step aliasing and mid-run regi
     }
     local res = SaveMigrationRunner.MigrateWithRegistry(env, registry, 3, 1, makeV3Validator())
     assert(res.success and res.status == "Migrated" and res.stepsApplied == 2)
+    assert(capturedFromStep1 ~= res.envelope)
+    assert(capturedFromStep1.sharedSub ~= res.envelope.sharedSub)
     assert(capturedFromStep1.v2Tag == "initial")
     assert(capturedFromStep1.sharedSub.marker == "original")
     assert(res.envelope.v2Tag == "updated_in_step_2")
@@ -599,6 +638,7 @@ runTest("SMR-11 Determinism: repeated migrations produce deeply equivalent resul
     local resA = SaveMigrationRunner.MigrateWithRegistry(envA, makeV1ToV3Registry(), 3, 1, makeV3Validator())
     local resB = SaveMigrationRunner.MigrateWithRegistry(envB, makeV1ToV3Registry(), 3, 1, makeV3Validator())
     assert(resA.success and resB.success)
+    assert(resA.status == resB.status and resA.stepsApplied == resB.stepsApplied and resA.wasMigrated == resB.wasMigrated)
     assert(deepEqual(resA.envelope, resB.envelope))
 
     local resRerun = SaveMigrationRunner.MigrateWithRegistry(resA.envelope, makeV1ToV3Registry(), 3, 1, makeV3Validator())
@@ -633,6 +673,7 @@ runTest("SMR-12 Missing migration step aborts before executing any step", functi
     local r2 = SaveMigrationRunner.MigrateWithRegistry(env, nonFnStep2, 3, 1, makeV3Validator())
     assert(not r2.success and r2.status == "MissingMigrationStep")
     assert(r2.stepsApplied == 0 and r2.envelope == nil and step1Calls == 0)
+    assert(hasIssueCode(r2, "MissingMigrationStep"))
 end)
 
 runTest("SMR-13 Bad step outputs fail closed (nil, primitive, unbumped, skipped, downgraded, non-integer)", function()
@@ -767,30 +808,35 @@ runTest("SMR-16 Post-validation failure handling (invalid, empty issues, throw, 
     end)
     assert(not r1.success and r1.status == "PostValidationFailed" and r1.envelope == nil)
     assert(not r1.wasMigrated and r1.stepsApplied == 1 and hasIssueCode(r1, "BadX"))
+    assert(typeof(r1.errorMessage) == "string" and #r1.errorMessage > 0)
 
     local r2 = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), { [1] = function(e) e.schemaVersion = 2 return e end }, 2, 1, function()
         return { isValid = false, issues = {} }
     end)
     assert(not r2.success and r2.status == "PostValidationFailed" and r2.envelope == nil)
     assert(hasIssueCode(r2, "PostValidationFailed"))
+    assert(typeof(r2.errorMessage) == "string" and #r2.errorMessage > 0)
 
     local r3 = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), { [1] = function(e) e.schemaVersion = 2 return e end }, 2, 1, function()
         error("validator crashed")
     end)
     assert(not r3.success and r3.status == "PostValidationFailed" and r3.envelope == nil)
     assert(hasIssueCode(r3, "PostValidatorError"))
+    assert(typeof(r3.errorMessage) == "string" and #r3.errorMessage > 0)
 
     local r4 = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), { [1] = function(e) e.schemaVersion = 2 return e end }, 2, 1, function()
         return { isValid = true, issues = "not_an_array" }
     end)
     assert(not r4.success and r4.status == "PostValidationFailed" and r4.envelope == nil)
     assert(hasIssueCode(r4, "InvalidPostValidatorReport"))
+    assert(typeof(r4.errorMessage) == "string" and #r4.errorMessage > 0)
 
     local r5 = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), { [1] = function(e) e.schemaVersion = 2 return e end }, 2, 1, function()
         return { isValid = false, issues = { [1] = { path = "a", code = "b", message = "c" }, [3] = { path = "d", code = "e", message = "f" } } }
     end)
     assert(not r5.success and r5.status == "PostValidationFailed" and r5.envelope == nil)
     assert(hasIssueCode(r5, "InvalidPostValidatorReport"))
+    assert(typeof(r5.errorMessage) == "string" and #r5.errorMessage > 0)
 end)
 
 runTest("SMR-17 Unsafe raw inputs fail closed with zero migration steps and zero metamethod calls", function()
@@ -886,18 +932,215 @@ runTest("SMR-20 Frozen registry and frozen rawEnvelope succeed without mutation"
     local frozenReg = table.freeze(makeV1ToV3Registry())
     local rCurrent = SaveMigrationRunner.MigrateEnvelopeIfNeeded(frozenEnv)
     assert(rCurrent.success and rCurrent.status == "AlreadyCurrent")
+    assert(rCurrent.envelope ~= frozenEnv and not table.isfrozen(rCurrent.envelope))
 
     local rMig = SaveMigrationRunner.MigrateWithRegistry(frozenEnv, frozenReg, 3, 1, makeV3Validator())
     assert(rMig.success and rMig.status == "Migrated" and rMig.stepsApplied == 2)
     assert(not table.isfrozen(rMig.envelope))
+    assert(table.isfrozen(frozenEnv) and table.isfrozen(frozenReg))
 end)
 
-print(string.format("SUMMARY: %d passed, %d failed", passed, failed))
+runTest("SMR-21 Post-validator accepts exactly MAX_EXTRACTED_ISSUES (256) issues", function()
+    local maxCount = SaveMigrationRunner.MAX_EXTRACTED_ISSUES
+    assert(maxCount == 256)
+    local issues = {}
+    for i = 1, maxCount do
+        issues[i] = {
+            path = "envelope.field_" .. tostring(i),
+            code = "Issue_" .. tostring(i),
+            message = "msg " .. tostring(i),
+        }
+    end
+    local res = SaveMigrationRunner.MigrateWithRegistry(
+        makeValidV1Envelope(),
+        { [1] = function(e) e.schemaVersion = 2 return e end },
+        2,
+        1,
+        function()
+            return { isValid = false, issues = issues }
+        end
+    )
+    assert(not res.success and res.status == "PostValidationFailed" and res.envelope == nil)
+    assert(#res.issues == maxCount)
+    assert(res.issues[1].code == "Issue_1" and res.issues[maxCount].code == "Issue_" .. tostring(maxCount))
+end)
+
+runTest("SMR-22 Post-validator rejects oversized issue arrays (257 and 50000) with PostValidatorIssueLimitExceeded", function()
+    local maxCount = SaveMigrationRunner.MAX_EXTRACTED_ISSUES
+    local overByOne = {}
+    for i = 1, maxCount + 1 do
+        overByOne[i] = {
+            path = "envelope.field_" .. tostring(i),
+            code = "Issue_" .. tostring(i),
+            message = "msg " .. tostring(i),
+        }
+    end
+    local r1 = SaveMigrationRunner.MigrateWithRegistry(
+        makeValidV1Envelope(),
+        { [1] = function(e) e.schemaVersion = 2 return e end },
+        2,
+        1,
+        function()
+            return { isValid = false, issues = overByOne }
+        end
+    )
+    assert(not r1.success and r1.status == "PostValidationFailed" and r1.envelope == nil)
+    assert(#r1.issues == 1 and hasIssueCode(r1, "PostValidatorIssueLimitExceeded"))
+    assert(typeof(r1.errorMessage) == "string" and string.find(r1.errorMessage, tostring(maxCount), 1, true) ~= nil)
+
+    local huge = {}
+    for i = 1, 50000 do
+        huge[i] = { path = "p", code = "c", message = "m" }
+    end
+    local r2 = SaveMigrationRunner.MigrateWithRegistry(
+        makeValidV1Envelope(),
+        { [1] = function(e) e.schemaVersion = 2 return e end },
+        2,
+        1,
+        function()
+            return { isValid = false, issues = huge }
+        end
+    )
+    assert(not r2.success and r2.status == "PostValidationFailed" and r2.envelope == nil)
+    assert(#r2.issues == 1 and hasIssueCode(r2, "PostValidatorIssueLimitExceeded"))
+end)
+
+runTest("SMR-23 Post-validator rejects sparse arrays, invalid keys, and metatable-bearing report/issues/entries", function()
+    local stepReg = { [1] = function(e) e.schemaVersion = 2 return e end }
+    local sampleIssue = { path = "envelope.x", code = "X", message = "bad x" }
+
+    -- Small hole sparse array and huge-index sparse array
+    local sparseCases = {
+        { [1] = sampleIssue, [3] = sampleIssue },
+        { [1] = sampleIssue, [1000000] = sampleIssue },
+    }
+    for _, sparseIssues in sparseCases do
+        local res = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), stepReg, 2, 1, function()
+            return { isValid = false, issues = sparseIssues }
+        end)
+        assert(not res.success and res.status == "PostValidationFailed" and res.envelope == nil)
+        assert(hasIssueCode(res, "InvalidPostValidatorReport"))
+    end
+
+    -- Invalid keys: 0, -1, 1.5, string key
+    local badKeyCases = {
+        { [0] = sampleIssue },
+        { [-1] = sampleIssue },
+        { [1.5] = sampleIssue },
+        { foo = sampleIssue },
+    }
+    for _, badIssues in badKeyCases do
+        local res = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), stepReg, 2, 1, function()
+            return { isValid = false, issues = badIssues }
+        end)
+        assert(not res.success and res.status == "PostValidationFailed" and res.envelope == nil)
+        assert(hasIssueCode(res, "InvalidPostValidatorReport"))
+    end
+
+    -- Metatable-bearing report, issues table, and individual issue entry (no __iter/__index invocation)
+    local reportIndexCalled = false
+    local rMtReport = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), stepReg, 2, 1, function()
+        return setmetatable({ isValid = false, issues = {} }, {
+            __index = function()
+                reportIndexCalled = true
+                return nil
+            end,
+        })
+    end)
+    assert(not rMtReport.success and rMtReport.status == "PostValidationFailed" and hasIssueCode(rMtReport, "InvalidPostValidatorReport"))
+    assert(not reportIndexCalled)
+
+    local issuesIterCalled = false
+    local issuesIndexCalled = false
+    local rMtIssues = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), stepReg, 2, 1, function()
+        return {
+            isValid = false,
+            issues = setmetatable({}, {
+                __iter = function()
+                    issuesIterCalled = true
+                    return function() return nil end
+                end,
+                __index = function()
+                    issuesIndexCalled = true
+                    return sampleIssue
+                end,
+            }),
+        }
+    end)
+    assert(not rMtIssues.success and rMtIssues.status == "PostValidationFailed" and hasIssueCode(rMtIssues, "InvalidPostValidatorReport"))
+    assert(not issuesIterCalled and not issuesIndexCalled)
+
+    local entryIndexCalled = false
+    local rMtEntry = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), stepReg, 2, 1, function()
+        return {
+            isValid = false,
+            issues = {
+                setmetatable({}, {
+                    __index = function()
+                        entryIndexCalled = true
+                        return "x"
+                    end,
+                }),
+            },
+        }
+    end)
+    assert(not rMtEntry.success and rMtEntry.status == "PostValidationFailed" and hasIssueCode(rMtEntry, "InvalidPostValidatorReport"))
+    assert(not entryIndexCalled)
+end)
+
+runTest("SMR-24 Wrapper-like Uninitialized record or nil envelope fails closed as CorruptData (never UninitializedSkipped)", function()
+    for _, badInput in {
+        { recordState = "Uninitialized" },
+        {},
+    } do
+        local res = SaveMigrationRunner.MigrateEnvelopeIfNeeded(badInput)
+        assert(not res.success and res.status == "CorruptData")
+        assert(res.status ~= "UninitializedSkipped" and res.envelope == nil)
+        assert(hasIssueCode(res, "CorruptSchemaVersion"))
+    end
+
+    local nilRes = SaveMigrationRunner.MigrateEnvelopeIfNeeded(nil)
+    assert(not nilRes.success and nilRes.status == "CorruptData")
+    assert(nilRes.status ~= "UninitializedSkipped" and nilRes.envelope == nil)
+    assert(hasIssueCode(nilRes, "InvalidType"))
+end)
+
+local total = passed + failed
+print(string.format("SUMMARY: %d passed, %d failed, %d total", passed, failed, total))
 if failed > 0 then
     error("Stage 3B behavioral tests failed: " .. tostring(failed))
 end
 '@
 
 [void]$sb.AppendLine($tests)
-[System.IO.File]::WriteAllText($bundlePath, $sb.ToString(), [System.Text.UTF8Encoding]::new($false))
-Write-Output "Bundled tests to $bundlePath"
+$bundleText = $sb.ToString()
+
+New-Item -ItemType Directory -Path $scratchDir -Force | Out-Null
+try {
+    [System.IO.File]::WriteAllText($tempBundlePath, $bundleText, $utf8NoBom)
+
+    if (-not [string]::IsNullOrWhiteSpace($OutputBundlePath)) {
+        $resolvedOut = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputBundlePath)
+        $outDir = Split-Path -Parent $resolvedOut
+        if (-not [string]::IsNullOrWhiteSpace($outDir) -and -not (Test-Path -LiteralPath $outDir)) {
+            New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+        }
+        [System.IO.File]::WriteAllText($resolvedOut, $bundleText, $utf8NoBom)
+        Write-Output "Bundled tests to $resolvedOut"
+    }
+
+    if (-not $BundleOnly) {
+        $luauCmd = Get-Command luau -ErrorAction SilentlyContinue
+        if ($null -eq $luauCmd) {
+            throw "luau executable not found on PATH."
+        }
+        & $luauCmd.Source $tempBundlePath
+        if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+        }
+    }
+} finally {
+    if (Test-Path -LiteralPath $scratchDir) {
+        Remove-Item -LiteralPath $scratchDir -Recurse -Force
+    }
+}

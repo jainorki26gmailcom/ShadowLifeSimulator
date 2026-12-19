@@ -4853,11 +4853,12 @@ __modules["ServerScriptService.Database.SaveMigrationRunner"] = function(script,
     and post-validation-failing migrations with envelope = nil; and performs zero
     yielding, DataStore calls, session-lock operations, or external side effects.
 
-    Note: The `"UninitializedSkipped"` status is retained in MigrationStatus to
-    match the approved L5 contract for callers handling StoredPlayerRecord
-    wrappers with recordState == "Uninitialized" and envelope == nil. Passing nil
-    as an envelope to MigrateEnvelopeIfNeeded or MigrateWithRegistry fails closed
-    with status = "CorruptData".
+    API Boundary: Operates strictly on ServerSaveEnvelope payloads, not
+    StoredPlayerRecord wrappers. Callers (e.g., Stage 4+ PlayerSaveQueue /
+    PersistenceService) are responsible for skipping migration when
+    recordState == "Uninitialized" and envelope == nil. Passing nil directly
+    into MigrateEnvelopeIfNeeded or MigrateWithRegistry fails closed with
+    status = "CorruptData".
 ]]
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -4875,6 +4876,7 @@ local SaveSerializer = require(Database:WaitForChild("SaveSerializer"))
 local ServerSaveValidator = require(Database:WaitForChild("ServerSaveValidator"))
 
 local MAX_SAFE_INTEGER = 9007199254740991
+local MAX_EXTRACTED_ISSUES = 256
 
 -- Production baseline is v1 (MIN_SUPPORTED == CURRENT == 1): no v0 -> v1 step exists.
 local DEFAULT_MIGRATION_REGISTRY: MigrationRegistry = table.freeze({})
@@ -4885,7 +4887,6 @@ export type MigrationRegistry = { [number]: MigrationStepFn }
 export type MigrationStatus =
     | "AlreadyCurrent"
     | "Migrated"
-    | "UninitializedSkipped"
     | "CorruptData"
     | "UnsupportedSchemaVersion"
     | "FutureSchemaVersion"
@@ -4908,6 +4909,7 @@ export type MigrationResult = {
 export type PostValidatorFn = (migrated: unknown) -> CommonTypes.ValidationReport
 
 local SaveMigrationRunner = {}
+SaveMigrationRunner.MAX_EXTRACTED_ISSUES = MAX_EXTRACTED_ISSUES
 
 local function isPositiveSafeInteger(value: unknown): boolean
     if typeof(value) ~= "number" then
@@ -4970,18 +4972,30 @@ end
 
 local function extractSafeIssues(
     rawReport: unknown
-): (boolean, boolean, { CommonTypes.ValidationIssue }, string?)
+): (boolean, boolean, { CommonTypes.ValidationIssue }, string?, string?)
     if typeof(rawReport) ~= "table" or hasMetatable(rawReport) then
-        return false, false, {}, "Post-validator must return a plain ValidationReport table."
+        return false,
+            false,
+            {},
+            "InvalidPostValidatorReport",
+            "Post-validator must return a plain ValidationReport table."
     end
 
     local report = rawReport :: { [unknown]: unknown }
     if typeof(report.isValid) ~= "boolean" then
-        return false, false, {}, "Post-validator report.isValid must be a boolean."
+        return false,
+            false,
+            {},
+            "InvalidPostValidatorReport",
+            "Post-validator report.isValid must be a boolean."
     end
 
     if typeof(report.issues) ~= "table" or hasMetatable(report.issues) then
-        return false, false, {}, "Post-validator report.issues must be a plain array table."
+        return false,
+            false,
+            {},
+            "InvalidPostValidatorReport",
+            "Post-validator report.issues must be a plain array table."
     end
 
     local copied: { CommonTypes.ValidationIssue } = {}
@@ -4989,17 +5003,32 @@ local function extractSafeIssues(
     local count = 0
     local maxIndex = 0
     for key, _ in rawIssues do
-        if not isPositiveSafeInteger(key) then
-            return false, false, {}, "Post-validator report.issues must use positive integer keys."
-        end
         count += 1
+        if count > MAX_EXTRACTED_ISSUES then
+            local msg = string.format(
+                "Post-validator report.issues exceeded maximum allowed count (%d).",
+                MAX_EXTRACTED_ISSUES
+            )
+            return false, false, {}, "PostValidatorIssueLimitExceeded", msg
+        end
+        if not isPositiveSafeInteger(key) then
+            return false,
+                false,
+                {},
+                "InvalidPostValidatorReport",
+                "Post-validator report.issues must use positive integer keys."
+        end
         local idx = key :: number
         if idx > maxIndex then
             maxIndex = idx
         end
     end
     if count ~= maxIndex then
-        return false, false, {}, "Post-validator report.issues cannot contain sparse holes."
+        return false,
+            false,
+            {},
+            "InvalidPostValidatorReport",
+            "Post-validator report.issues cannot contain sparse holes."
     end
 
     for i = 1, count do
@@ -5008,6 +5037,7 @@ local function extractSafeIssues(
             return false,
                 false,
                 {},
+                "InvalidPostValidatorReport",
                 string.format("Post-validator report.issues[%d] must be a plain table.", i)
         end
         local item = entry :: { [unknown]: unknown }
@@ -5019,6 +5049,7 @@ local function extractSafeIssues(
             return false,
                 false,
                 {},
+                "InvalidPostValidatorReport",
                 string.format(
                     "Post-validator report.issues[%d] must have string path, code, and message.",
                     i
@@ -5031,7 +5062,7 @@ local function extractSafeIssues(
         })
     end
 
-    return true, report.isValid :: boolean, copied, nil
+    return true, report.isValid :: boolean, copied, nil, nil
 end
 
 local function runPostValidator(
@@ -5044,10 +5075,11 @@ local function runPostValidator(
         return false, makeSingleIssue("envelope", "PostValidatorError", msg), msg
     end
 
-    local reportOk, isValid, copiedIssues, reportErr = extractSafeIssues(rawReport)
+    local reportOk, isValid, copiedIssues, reportErrCode, reportErr = extractSafeIssues(rawReport)
     if not reportOk then
+        local code = reportErrCode or "InvalidPostValidatorReport"
         local msg = reportErr or "Post-validator returned an invalid report."
-        return false, makeSingleIssue("envelope", "InvalidPostValidatorReport", msg), msg
+        return false, makeSingleIssue("envelope", code, msg), msg
     end
 
     if not isValid then
@@ -5687,6 +5719,8 @@ runTest("SMR-04 Production rejects malformed schema versions and non-table envel
 
     local nilRes = SaveMigrationRunner.MigrateEnvelopeIfNeeded(nil)
     assert(not nilRes.success and nilRes.status == "CorruptData" and nilRes.envelope == nil)
+    assert(hasIssueCode(nilRes, "InvalidType"))
+    assert(typeof(nilRes.errorMessage) == "string" and #nilRes.errorMessage > 0)
 end)
 
 runTest("SMR-05 Production MigrateEnvelopeIfNeeded rejects invalid v1 envelope via post-validation", function()
@@ -5760,6 +5794,13 @@ end)
 runTest("SMR-09 Input immutability on success and mid-chain failure", function()
     local env = makeValidV1Envelope()
     local snapshot = DeepCopyUtility.DeepCopy(env)
+    local okRes = SaveMigrationRunner.MigrateWithRegistry(env, makeV1ToV3Registry(), 3, 1, makeV3Validator())
+    assert(okRes.success and okRes.status == "Migrated" and okRes.envelope ~= nil)
+    assert(deepEqual(env, snapshot))
+    okRes.envelope.currentYear = 555
+    okRes.envelope.characters.char_child1.fullName = "ChangedAfterSuccess"
+    assert(deepEqual(env, snapshot))
+
     local failingRegistry = {
         [1] = function(working)
             working.currentYear = 999
@@ -5802,6 +5843,8 @@ runTest("SMR-10 Stepwise isolation prevents cross-step aliasing and mid-run regi
     }
     local res = SaveMigrationRunner.MigrateWithRegistry(env, registry, 3, 1, makeV3Validator())
     assert(res.success and res.status == "Migrated" and res.stepsApplied == 2)
+    assert(capturedFromStep1 ~= res.envelope)
+    assert(capturedFromStep1.sharedSub ~= res.envelope.sharedSub)
     assert(capturedFromStep1.v2Tag == "initial")
     assert(capturedFromStep1.sharedSub.marker == "original")
     assert(res.envelope.v2Tag == "updated_in_step_2")
@@ -5814,6 +5857,7 @@ runTest("SMR-11 Determinism: repeated migrations produce deeply equivalent resul
     local resA = SaveMigrationRunner.MigrateWithRegistry(envA, makeV1ToV3Registry(), 3, 1, makeV3Validator())
     local resB = SaveMigrationRunner.MigrateWithRegistry(envB, makeV1ToV3Registry(), 3, 1, makeV3Validator())
     assert(resA.success and resB.success)
+    assert(resA.status == resB.status and resA.stepsApplied == resB.stepsApplied and resA.wasMigrated == resB.wasMigrated)
     assert(deepEqual(resA.envelope, resB.envelope))
 
     local resRerun = SaveMigrationRunner.MigrateWithRegistry(resA.envelope, makeV1ToV3Registry(), 3, 1, makeV3Validator())
@@ -5848,6 +5892,7 @@ runTest("SMR-12 Missing migration step aborts before executing any step", functi
     local r2 = SaveMigrationRunner.MigrateWithRegistry(env, nonFnStep2, 3, 1, makeV3Validator())
     assert(not r2.success and r2.status == "MissingMigrationStep")
     assert(r2.stepsApplied == 0 and r2.envelope == nil and step1Calls == 0)
+    assert(hasIssueCode(r2, "MissingMigrationStep"))
 end)
 
 runTest("SMR-13 Bad step outputs fail closed (nil, primitive, unbumped, skipped, downgraded, non-integer)", function()
@@ -5982,30 +6027,35 @@ runTest("SMR-16 Post-validation failure handling (invalid, empty issues, throw, 
     end)
     assert(not r1.success and r1.status == "PostValidationFailed" and r1.envelope == nil)
     assert(not r1.wasMigrated and r1.stepsApplied == 1 and hasIssueCode(r1, "BadX"))
+    assert(typeof(r1.errorMessage) == "string" and #r1.errorMessage > 0)
 
     local r2 = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), { [1] = function(e) e.schemaVersion = 2 return e end }, 2, 1, function()
         return { isValid = false, issues = {} }
     end)
     assert(not r2.success and r2.status == "PostValidationFailed" and r2.envelope == nil)
     assert(hasIssueCode(r2, "PostValidationFailed"))
+    assert(typeof(r2.errorMessage) == "string" and #r2.errorMessage > 0)
 
     local r3 = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), { [1] = function(e) e.schemaVersion = 2 return e end }, 2, 1, function()
         error("validator crashed")
     end)
     assert(not r3.success and r3.status == "PostValidationFailed" and r3.envelope == nil)
     assert(hasIssueCode(r3, "PostValidatorError"))
+    assert(typeof(r3.errorMessage) == "string" and #r3.errorMessage > 0)
 
     local r4 = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), { [1] = function(e) e.schemaVersion = 2 return e end }, 2, 1, function()
         return { isValid = true, issues = "not_an_array" }
     end)
     assert(not r4.success and r4.status == "PostValidationFailed" and r4.envelope == nil)
     assert(hasIssueCode(r4, "InvalidPostValidatorReport"))
+    assert(typeof(r4.errorMessage) == "string" and #r4.errorMessage > 0)
 
     local r5 = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), { [1] = function(e) e.schemaVersion = 2 return e end }, 2, 1, function()
         return { isValid = false, issues = { [1] = { path = "a", code = "b", message = "c" }, [3] = { path = "d", code = "e", message = "f" } } }
     end)
     assert(not r5.success and r5.status == "PostValidationFailed" and r5.envelope == nil)
     assert(hasIssueCode(r5, "InvalidPostValidatorReport"))
+    assert(typeof(r5.errorMessage) == "string" and #r5.errorMessage > 0)
 end)
 
 runTest("SMR-17 Unsafe raw inputs fail closed with zero migration steps and zero metamethod calls", function()
@@ -6101,13 +6151,181 @@ runTest("SMR-20 Frozen registry and frozen rawEnvelope succeed without mutation"
     local frozenReg = table.freeze(makeV1ToV3Registry())
     local rCurrent = SaveMigrationRunner.MigrateEnvelopeIfNeeded(frozenEnv)
     assert(rCurrent.success and rCurrent.status == "AlreadyCurrent")
+    assert(rCurrent.envelope ~= frozenEnv and not table.isfrozen(rCurrent.envelope))
 
     local rMig = SaveMigrationRunner.MigrateWithRegistry(frozenEnv, frozenReg, 3, 1, makeV3Validator())
     assert(rMig.success and rMig.status == "Migrated" and rMig.stepsApplied == 2)
     assert(not table.isfrozen(rMig.envelope))
+    assert(table.isfrozen(frozenEnv) and table.isfrozen(frozenReg))
 end)
 
-print(string.format("SUMMARY: %d passed, %d failed", passed, failed))
+runTest("SMR-21 Post-validator accepts exactly MAX_EXTRACTED_ISSUES (256) issues", function()
+    local maxCount = SaveMigrationRunner.MAX_EXTRACTED_ISSUES
+    assert(maxCount == 256)
+    local issues = {}
+    for i = 1, maxCount do
+        issues[i] = {
+            path = "envelope.field_" .. tostring(i),
+            code = "Issue_" .. tostring(i),
+            message = "msg " .. tostring(i),
+        }
+    end
+    local res = SaveMigrationRunner.MigrateWithRegistry(
+        makeValidV1Envelope(),
+        { [1] = function(e) e.schemaVersion = 2 return e end },
+        2,
+        1,
+        function()
+            return { isValid = false, issues = issues }
+        end
+    )
+    assert(not res.success and res.status == "PostValidationFailed" and res.envelope == nil)
+    assert(#res.issues == maxCount)
+    assert(res.issues[1].code == "Issue_1" and res.issues[maxCount].code == "Issue_" .. tostring(maxCount))
+end)
+
+runTest("SMR-22 Post-validator rejects oversized issue arrays (257 and 50000) with PostValidatorIssueLimitExceeded", function()
+    local maxCount = SaveMigrationRunner.MAX_EXTRACTED_ISSUES
+    local overByOne = {}
+    for i = 1, maxCount + 1 do
+        overByOne[i] = {
+            path = "envelope.field_" .. tostring(i),
+            code = "Issue_" .. tostring(i),
+            message = "msg " .. tostring(i),
+        }
+    end
+    local r1 = SaveMigrationRunner.MigrateWithRegistry(
+        makeValidV1Envelope(),
+        { [1] = function(e) e.schemaVersion = 2 return e end },
+        2,
+        1,
+        function()
+            return { isValid = false, issues = overByOne }
+        end
+    )
+    assert(not r1.success and r1.status == "PostValidationFailed" and r1.envelope == nil)
+    assert(#r1.issues == 1 and hasIssueCode(r1, "PostValidatorIssueLimitExceeded"))
+    assert(typeof(r1.errorMessage) == "string" and string.find(r1.errorMessage, tostring(maxCount), 1, true) ~= nil)
+
+    local huge = {}
+    for i = 1, 50000 do
+        huge[i] = { path = "p", code = "c", message = "m" }
+    end
+    local r2 = SaveMigrationRunner.MigrateWithRegistry(
+        makeValidV1Envelope(),
+        { [1] = function(e) e.schemaVersion = 2 return e end },
+        2,
+        1,
+        function()
+            return { isValid = false, issues = huge }
+        end
+    )
+    assert(not r2.success and r2.status == "PostValidationFailed" and r2.envelope == nil)
+    assert(#r2.issues == 1 and hasIssueCode(r2, "PostValidatorIssueLimitExceeded"))
+end)
+
+runTest("SMR-23 Post-validator rejects sparse arrays, invalid keys, and metatable-bearing report/issues/entries", function()
+    local stepReg = { [1] = function(e) e.schemaVersion = 2 return e end }
+    local sampleIssue = { path = "envelope.x", code = "X", message = "bad x" }
+
+    -- Small hole sparse array and huge-index sparse array
+    local sparseCases = {
+        { [1] = sampleIssue, [3] = sampleIssue },
+        { [1] = sampleIssue, [1000000] = sampleIssue },
+    }
+    for _, sparseIssues in sparseCases do
+        local res = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), stepReg, 2, 1, function()
+            return { isValid = false, issues = sparseIssues }
+        end)
+        assert(not res.success and res.status == "PostValidationFailed" and res.envelope == nil)
+        assert(hasIssueCode(res, "InvalidPostValidatorReport"))
+    end
+
+    -- Invalid keys: 0, -1, 1.5, string key
+    local badKeyCases = {
+        { [0] = sampleIssue },
+        { [-1] = sampleIssue },
+        { [1.5] = sampleIssue },
+        { foo = sampleIssue },
+    }
+    for _, badIssues in badKeyCases do
+        local res = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), stepReg, 2, 1, function()
+            return { isValid = false, issues = badIssues }
+        end)
+        assert(not res.success and res.status == "PostValidationFailed" and res.envelope == nil)
+        assert(hasIssueCode(res, "InvalidPostValidatorReport"))
+    end
+
+    -- Metatable-bearing report, issues table, and individual issue entry (no __iter/__index invocation)
+    local reportIndexCalled = false
+    local rMtReport = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), stepReg, 2, 1, function()
+        return setmetatable({ isValid = false, issues = {} }, {
+            __index = function()
+                reportIndexCalled = true
+                return nil
+            end,
+        })
+    end)
+    assert(not rMtReport.success and rMtReport.status == "PostValidationFailed" and hasIssueCode(rMtReport, "InvalidPostValidatorReport"))
+    assert(not reportIndexCalled)
+
+    local issuesIterCalled = false
+    local issuesIndexCalled = false
+    local rMtIssues = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), stepReg, 2, 1, function()
+        return {
+            isValid = false,
+            issues = setmetatable({}, {
+                __iter = function()
+                    issuesIterCalled = true
+                    return function() return nil end
+                end,
+                __index = function()
+                    issuesIndexCalled = true
+                    return sampleIssue
+                end,
+            }),
+        }
+    end)
+    assert(not rMtIssues.success and rMtIssues.status == "PostValidationFailed" and hasIssueCode(rMtIssues, "InvalidPostValidatorReport"))
+    assert(not issuesIterCalled and not issuesIndexCalled)
+
+    local entryIndexCalled = false
+    local rMtEntry = SaveMigrationRunner.MigrateWithRegistry(makeValidV1Envelope(), stepReg, 2, 1, function()
+        return {
+            isValid = false,
+            issues = {
+                setmetatable({}, {
+                    __index = function()
+                        entryIndexCalled = true
+                        return "x"
+                    end,
+                }),
+            },
+        }
+    end)
+    assert(not rMtEntry.success and rMtEntry.status == "PostValidationFailed" and hasIssueCode(rMtEntry, "InvalidPostValidatorReport"))
+    assert(not entryIndexCalled)
+end)
+
+runTest("SMR-24 Wrapper-like Uninitialized record or nil envelope fails closed as CorruptData (never UninitializedSkipped)", function()
+    for _, badInput in {
+        { recordState = "Uninitialized" },
+        {},
+    } do
+        local res = SaveMigrationRunner.MigrateEnvelopeIfNeeded(badInput)
+        assert(not res.success and res.status == "CorruptData")
+        assert(res.status ~= "UninitializedSkipped" and res.envelope == nil)
+        assert(hasIssueCode(res, "CorruptSchemaVersion"))
+    end
+
+    local nilRes = SaveMigrationRunner.MigrateEnvelopeIfNeeded(nil)
+    assert(not nilRes.success and nilRes.status == "CorruptData")
+    assert(nilRes.status ~= "UninitializedSkipped" and nilRes.envelope == nil)
+    assert(hasIssueCode(nilRes, "InvalidType"))
+end)
+
+local total = passed + failed
+print(string.format("SUMMARY: %d passed, %d failed, %d total", passed, failed, total))
 if failed > 0 then
     error("Stage 3B behavioral tests failed: " .. tostring(failed))
 end

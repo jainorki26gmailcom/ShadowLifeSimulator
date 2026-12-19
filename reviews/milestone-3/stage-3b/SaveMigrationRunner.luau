@@ -10,11 +10,12 @@
     and post-validation-failing migrations with envelope = nil; and performs zero
     yielding, DataStore calls, session-lock operations, or external side effects.
 
-    Note: The `"UninitializedSkipped"` status is retained in MigrationStatus to
-    match the approved L5 contract for callers handling StoredPlayerRecord
-    wrappers with recordState == "Uninitialized" and envelope == nil. Passing nil
-    as an envelope to MigrateEnvelopeIfNeeded or MigrateWithRegistry fails closed
-    with status = "CorruptData".
+    API Boundary: Operates strictly on ServerSaveEnvelope payloads, not
+    StoredPlayerRecord wrappers. Callers (e.g., Stage 4+ PlayerSaveQueue /
+    PersistenceService) are responsible for skipping migration when
+    recordState == "Uninitialized" and envelope == nil. Passing nil directly
+    into MigrateEnvelopeIfNeeded or MigrateWithRegistry fails closed with
+    status = "CorruptData".
 ]]
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -32,6 +33,7 @@ local SaveSerializer = require(Database:WaitForChild("SaveSerializer"))
 local ServerSaveValidator = require(Database:WaitForChild("ServerSaveValidator"))
 
 local MAX_SAFE_INTEGER = 9007199254740991
+local MAX_EXTRACTED_ISSUES = 256
 
 -- Production baseline is v1 (MIN_SUPPORTED == CURRENT == 1): no v0 -> v1 step exists.
 local DEFAULT_MIGRATION_REGISTRY: MigrationRegistry = table.freeze({})
@@ -42,7 +44,6 @@ export type MigrationRegistry = { [number]: MigrationStepFn }
 export type MigrationStatus =
     | "AlreadyCurrent"
     | "Migrated"
-    | "UninitializedSkipped"
     | "CorruptData"
     | "UnsupportedSchemaVersion"
     | "FutureSchemaVersion"
@@ -65,6 +66,7 @@ export type MigrationResult = {
 export type PostValidatorFn = (migrated: unknown) -> CommonTypes.ValidationReport
 
 local SaveMigrationRunner = {}
+SaveMigrationRunner.MAX_EXTRACTED_ISSUES = MAX_EXTRACTED_ISSUES
 
 local function isPositiveSafeInteger(value: unknown): boolean
     if typeof(value) ~= "number" then
@@ -127,18 +129,30 @@ end
 
 local function extractSafeIssues(
     rawReport: unknown
-): (boolean, boolean, { CommonTypes.ValidationIssue }, string?)
+): (boolean, boolean, { CommonTypes.ValidationIssue }, string?, string?)
     if typeof(rawReport) ~= "table" or hasMetatable(rawReport) then
-        return false, false, {}, "Post-validator must return a plain ValidationReport table."
+        return false,
+            false,
+            {},
+            "InvalidPostValidatorReport",
+            "Post-validator must return a plain ValidationReport table."
     end
 
     local report = rawReport :: { [unknown]: unknown }
     if typeof(report.isValid) ~= "boolean" then
-        return false, false, {}, "Post-validator report.isValid must be a boolean."
+        return false,
+            false,
+            {},
+            "InvalidPostValidatorReport",
+            "Post-validator report.isValid must be a boolean."
     end
 
     if typeof(report.issues) ~= "table" or hasMetatable(report.issues) then
-        return false, false, {}, "Post-validator report.issues must be a plain array table."
+        return false,
+            false,
+            {},
+            "InvalidPostValidatorReport",
+            "Post-validator report.issues must be a plain array table."
     end
 
     local copied: { CommonTypes.ValidationIssue } = {}
@@ -146,17 +160,32 @@ local function extractSafeIssues(
     local count = 0
     local maxIndex = 0
     for key, _ in rawIssues do
-        if not isPositiveSafeInteger(key) then
-            return false, false, {}, "Post-validator report.issues must use positive integer keys."
-        end
         count += 1
+        if count > MAX_EXTRACTED_ISSUES then
+            local msg = string.format(
+                "Post-validator report.issues exceeded maximum allowed count (%d).",
+                MAX_EXTRACTED_ISSUES
+            )
+            return false, false, {}, "PostValidatorIssueLimitExceeded", msg
+        end
+        if not isPositiveSafeInteger(key) then
+            return false,
+                false,
+                {},
+                "InvalidPostValidatorReport",
+                "Post-validator report.issues must use positive integer keys."
+        end
         local idx = key :: number
         if idx > maxIndex then
             maxIndex = idx
         end
     end
     if count ~= maxIndex then
-        return false, false, {}, "Post-validator report.issues cannot contain sparse holes."
+        return false,
+            false,
+            {},
+            "InvalidPostValidatorReport",
+            "Post-validator report.issues cannot contain sparse holes."
     end
 
     for i = 1, count do
@@ -165,6 +194,7 @@ local function extractSafeIssues(
             return false,
                 false,
                 {},
+                "InvalidPostValidatorReport",
                 string.format("Post-validator report.issues[%d] must be a plain table.", i)
         end
         local item = entry :: { [unknown]: unknown }
@@ -176,6 +206,7 @@ local function extractSafeIssues(
             return false,
                 false,
                 {},
+                "InvalidPostValidatorReport",
                 string.format(
                     "Post-validator report.issues[%d] must have string path, code, and message.",
                     i
@@ -188,7 +219,7 @@ local function extractSafeIssues(
         })
     end
 
-    return true, report.isValid :: boolean, copied, nil
+    return true, report.isValid :: boolean, copied, nil, nil
 end
 
 local function runPostValidator(
@@ -201,10 +232,11 @@ local function runPostValidator(
         return false, makeSingleIssue("envelope", "PostValidatorError", msg), msg
     end
 
-    local reportOk, isValid, copiedIssues, reportErr = extractSafeIssues(rawReport)
+    local reportOk, isValid, copiedIssues, reportErrCode, reportErr = extractSafeIssues(rawReport)
     if not reportOk then
+        local code = reportErrCode or "InvalidPostValidatorReport"
         local msg = reportErr or "Post-validator returned an invalid report."
-        return false, makeSingleIssue("envelope", "InvalidPostValidatorReport", msg), msg
+        return false, makeSingleIssue("envelope", code, msg), msg
     end
 
     if not isValid then
