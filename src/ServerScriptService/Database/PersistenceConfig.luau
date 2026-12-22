@@ -29,6 +29,7 @@ PersistenceConfig.SESSION_LEASE_SECONDS = 300
 PersistenceConfig.SESSION_RENEWAL_INTERVAL_SECONDS = 90
 PersistenceConfig.LOCAL_SAFETY_WINDOW_SECONDS = 240
 PersistenceConfig.AUTOSAVE_INTERVAL_SECONDS = 150
+PersistenceConfig.MAX_CLOCK_SKEW_SECONDS = 30
 
 -- Bounded fast-rejoin lock-contention retry schedule (~8-10 seconds total).
 PersistenceConfig.JOIN_CONTENTION_MAX_ATTEMPTS = 4
@@ -134,6 +135,11 @@ local function validateConfiguration()
         PersistenceConfig.SESSION_RENEWAL_INTERVAL_SECONDS
             < PersistenceConfig.LOCAL_SAFETY_WINDOW_SECONDS,
         "SESSION_RENEWAL_INTERVAL_SECONDS must run before LOCAL_SAFETY_WINDOW_SECONDS."
+    )
+    assertNonNegativeNumber(PersistenceConfig.MAX_CLOCK_SKEW_SECONDS, "MAX_CLOCK_SKEW_SECONDS")
+    assert(
+        PersistenceConfig.MAX_CLOCK_SKEW_SECONDS <= 300,
+        "MAX_CLOCK_SKEW_SECONDS must stay bounded at <= 300s."
     )
 
     assertIntegerRange(
