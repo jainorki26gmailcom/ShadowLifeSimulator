@@ -209,13 +209,6 @@ local function toPublicSaveResult(
     }
 end
 
-local function isCrashRecoveryRecord(_record: PersistenceTypes.StoredPlayerRecord): boolean
-    -- AcquireOrInit returns the post-write record (which always holds this server's
-    -- newly acquired sessionLock). Detecting whether a prior expired lock existed
-    -- requires SessionLockProtocol/PlayerSaveQueue to surface that bit directly.
-    return false
-end
-
 --- Constructs one server-wide PlayerPersistenceService instance wrapping
 --- PlayerSaveQueue and owning all active per-user session state machines.
 function PlayerPersistenceService.new(deps: ServiceDependencies): PlayerPersistenceServiceInstance
@@ -582,7 +575,7 @@ function PlayerPersistenceService.new(deps: ServiceDependencies): PlayerPersiste
             )
         end
 
-        local wasCrashRecovery = isCrashRecoveryRecord(persisted)
+        local wasCrashRecovery = acqResult.wasCrashRecovery == true
 
         -- API boundary: skip migration strictly when recordState == "Uninitialized" and envelope == nil.
         if persisted.recordState == "Uninitialized" then

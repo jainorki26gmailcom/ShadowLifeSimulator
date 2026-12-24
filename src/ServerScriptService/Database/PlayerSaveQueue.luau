@@ -147,6 +147,7 @@ export type QueueOperationResult = PersistenceTypes.SaveResult & {
     persistedRecord: PersistenceTypes.StoredPlayerRecord?,
     requestStartMonotonic: number,
     committedSnapshotGeneration: number?,
+    wasCrashRecovery: boolean?,
     wasDeferredForBudget: boolean,
     wasCoalesced: boolean,
     rejectedAsStaleSnapshot: boolean,
@@ -258,6 +259,7 @@ type ActiveOp = {
     phase: ActivePhase,
     nextEligibleDispatchMonotonic: number,
     wasDeferredForBudget: boolean,
+    wasCrashRecovery: boolean,
     lastErrorMessage: string?,
     lastPersistedState: SessionLockProtocol.PersistedOpState?,
     waiters: { Waiter },
@@ -574,6 +576,7 @@ local function makeResult(
         recordState: PersistenceTypes.RecordState?,
         persistedRecord: PersistenceTypes.StoredPlayerRecord?,
         committedSnapshotGeneration: number?,
+        wasCrashRecovery: boolean?,
         wasDeferredForBudget: boolean?,
         wasCoalesced: boolean?,
         rejectedAsStaleSnapshot: boolean?,
@@ -595,6 +598,7 @@ local function makeResult(
         committedSnapshotGeneration = if options ~= nil
             then options.committedSnapshotGeneration
             else nil,
+        wasCrashRecovery = if options ~= nil then options.wasCrashRecovery else nil,
         wasDeferredForBudget = if options ~= nil and options.wasDeferredForBudget ~= nil
             then options.wasDeferredForBudget
             else false,
@@ -865,6 +869,7 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
                 persistedRecord = baseResult.persistedRecord,
                 requestStartMonotonic = baseResult.requestStartMonotonic,
                 committedSnapshotGeneration = baseResult.committedSnapshotGeneration,
+                wasCrashRecovery = baseResult.wasCrashRecovery,
                 wasDeferredForBudget = baseResult.wasDeferredForBudget,
                 wasCoalesced = isCoalesced,
                 rejectedAsStaleSnapshot = baseResult.rejectedAsStaleSnapshot,
@@ -1002,6 +1007,7 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
             phase = "ReadyForUpdate",
             nextEligibleDispatchMonotonic = 0,
             wasDeferredForBudget = false,
+            wasCrashRecovery = false,
             lastErrorMessage = nil,
             lastPersistedState = nil,
             waiters = pending.waiters,
@@ -1079,7 +1085,7 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
         local serverJobId = getServerJobId()
 
         if op.opKind == "AcquireOrInit" then
-            return SessionLockProtocol.BuildAcquireOrInitTransform({
+            local innerTransform = SessionLockProtocol.BuildAcquireOrInitTransform({
                 ownerUserId = op.userId,
                 sessionId = op.sessionId,
                 serverJobId = serverJobId,
@@ -1087,6 +1093,25 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
                 nowUnix = nowUnix,
                 placeVersion = placeVersion,
             })
+            return function(
+                existingValue: unknown,
+                keyMetadata: PersistenceTypes.DataStoreKeyMetadata?
+            ): unknown
+                if typeof(existingValue) == "table" then
+                    local existingLock = (existingValue :: { [unknown]: unknown }).sessionLock
+                    if
+                        typeof(existingLock) == "table"
+                        and (existingLock :: { [unknown]: unknown }).sessionId ~= op.sessionId
+                    then
+                        op.wasCrashRecovery = true
+                    else
+                        op.wasCrashRecovery = false
+                    end
+                else
+                    op.wasCrashRecovery = false
+                end
+                return innerTransform(existingValue, keyMetadata)
+            end
         elseif op.opKind == "InitialCommit" then
             return SessionLockProtocol.BuildInitialCommitTransform({
                 ownerUserId = op.userId,
@@ -1398,6 +1423,9 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
                                 then val :: PersistenceTypes.StoredPlayerRecord
                                 else nil,
                             committedSnapshotGeneration = op.snapshotGeneration,
+                            wasCrashRecovery = if op.opKind == "AcquireOrInit"
+                                then op.wasCrashRecovery
+                                else nil,
                             wasDeferredForBudget = op.wasDeferredForBudget,
                         }
                     )
@@ -1570,6 +1598,9 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
                             then persistedValue :: PersistenceTypes.StoredPlayerRecord
                             else nil,
                         committedSnapshotGeneration = op.snapshotGeneration,
+                        wasCrashRecovery = if op.opKind == "AcquireOrInit"
+                            then op.wasCrashRecovery
+                            else nil,
                         wasDeferredForBudget = op.wasDeferredForBudget,
                         persistedState = cls.state,
                     }
