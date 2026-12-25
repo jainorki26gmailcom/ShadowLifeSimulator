@@ -67,6 +67,36 @@ local COUNTER_FIELDS = {
     "archivedAncestorCount",
 }
 
+local CANONICAL_PERSISTED_STATES: { SessionLockProtocol.PersistedOpState } = {
+    "AlreadyCommitted_Reconciled",
+    "NotCommitted_StateUnchanged",
+    "LockedByOtherServer",
+    "SessionAlreadyOwned",
+    "OwnershipMismatch",
+    "FenceViolation_LockLost",
+    "RevisionConflict",
+    "SchemaUnsupportedOrCorrupt",
+    "UnsupportedSchemaVersion",
+    "FutureSchemaVersion",
+}
+table.freeze(CANONICAL_PERSISTED_STATES)
+
+local PERSISTED_STATE_INDEX_LOOKUP: { [string]: number } = {}
+for index, state in CANONICAL_PERSISTED_STATES do
+    PERSISTED_STATE_INDEX_LOOKUP[state] = index
+end
+table.freeze(PERSISTED_STATE_INDEX_LOOKUP)
+
+local function asPersistedOpState(state: string?): SessionLockProtocol.PersistedOpState
+    if state ~= nil then
+        local index = PERSISTED_STATE_INDEX_LOOKUP[state]
+        if index ~= nil then
+            return CANONICAL_PERSISTED_STATES[index]
+        end
+    end
+    return CANONICAL_PERSISTED_STATES[8]
+end
+
 export type SchedulerAdapter = {
     spawn: (fn: () -> ()) -> (),
     resumeThread: (th: thread, ...any) -> (boolean, string?),
@@ -486,6 +516,9 @@ local function makeDefaultScheduler(): SchedulerAdapter
     local function defaultSpawn(fn: () -> ())
         task.spawn(fn)
     end
+    local function defaultDefer(fn: () -> ())
+        task.defer(fn)
+    end
     local function defaultResumeThread(th: thread, ...: any): (boolean, string?)
         if coroutine.status(th) ~= "suspended" then
             return false, "thread_not_suspended"
@@ -496,7 +529,7 @@ local function makeDefaultScheduler(): SchedulerAdapter
     return {
         spawn = defaultSpawn,
         resumeThread = defaultResumeThread,
-        defer = task.defer,
+        defer = defaultDefer,
     }
 end
 
@@ -665,26 +698,32 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
         "scheduler.resumeThread must be a function."
     )
 
-    local clockUnix = if deps.clockUnix ~= nil then deps.clockUnix else defaultClockUnix
-    local clockMonotonic = if deps.clockMonotonic ~= nil
+    local clockUnix: () -> number = if deps.clockUnix ~= nil
+        then deps.clockUnix
+        else defaultClockUnix
+    local clockMonotonic: () -> number = if deps.clockMonotonic ~= nil
         then deps.clockMonotonic
         else defaultClockMonotonic
-    local generateId = if deps.generateId ~= nil then deps.generateId else defaultGenerateId
-    local waitFn = if deps.waitFn ~= nil then deps.waitFn else defaultWaitFn
-    local randomFn = if deps.randomFn ~= nil then deps.randomFn else defaultRandomFn
-    local getPlaceVersion = if deps.getPlaceVersion ~= nil
+    local generateId: () -> string = if deps.generateId ~= nil
+        then deps.generateId
+        else defaultGenerateId
+    local waitFn: (seconds: number) -> () = if deps.waitFn ~= nil
+        then deps.waitFn
+        else defaultWaitFn
+    local randomFn: () -> number = if deps.randomFn ~= nil then deps.randomFn else defaultRandomFn
+    local getPlaceVersion: () -> number = if deps.getPlaceVersion ~= nil
         then deps.getPlaceVersion
         else defaultGetPlaceVersion
-    local getServerJobId = if deps.getServerJobId ~= nil
+    local getServerJobId: () -> string = if deps.getServerJobId ~= nil
         then deps.getServerJobId
         else defaultGetServerJobId
-    local isPlayerPresent = if deps.isPlayerPresent ~= nil
+    local isPlayerPresent: (userId: number) -> boolean = if deps.isPlayerPresent ~= nil
         then deps.isPlayerPresent
         else defaultIsPlayerPresent
-    local externalIsShuttingDown = if deps.isShuttingDown ~= nil
+    local externalIsShuttingDown: () -> boolean = if deps.isShuttingDown ~= nil
         then deps.isShuttingDown
         else defaultIsShuttingDown
-    local externalGetShutdownDeadline = if deps.getShutdownDeadlineMonotonic ~= nil
+    local externalGetShutdownDeadline: () -> number? = if deps.getShutdownDeadlineMonotonic ~= nil
         then deps.getShutdownDeadlineMonotonic
         else defaultGetShutdownDeadline
     local canDispatchForSession = deps.canDispatchForSession
@@ -692,7 +731,7 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
     local onOperationSettled = deps.onOperationSettled
     local onLog = deps.onLog
 
-    local maxConcurrentBackground = if deps.maxConcurrentBackgroundDispatches ~= nil
+    local maxConcurrentBackground: number = if deps.maxConcurrentBackgroundDispatches ~= nil
         then deps.maxConcurrentBackgroundDispatches
         else DEFAULT_MAX_CONCURRENT_BACKGROUND
     assert(
@@ -700,7 +739,7 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
         "maxConcurrentBackgroundDispatches must be an integer in [1, 64]."
     )
 
-    local maxConcurrentUrgent = if deps.maxConcurrentUrgentDispatches ~= nil
+    local maxConcurrentUrgent: number = if deps.maxConcurrentUrgentDispatches ~= nil
         then deps.maxConcurrentUrgentDispatches
         else DEFAULT_MAX_CONCURRENT_URGENT
     assert(
@@ -708,7 +747,7 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
         "maxConcurrentUrgentDispatches must be an integer in [1, 64]."
     )
 
-    local globalThrottleCooldown = if deps.globalThrottleCooldownSeconds ~= nil
+    local globalThrottleCooldown: number = if deps.globalThrottleCooldownSeconds ~= nil
         then deps.globalThrottleCooldownSeconds
         else DEFAULT_GLOBAL_THROTTLE_COOLDOWN_SECONDS
     assert(
@@ -762,7 +801,8 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
     end
 
     local function emitFence(userId: number, sessionId: PersistenceTypes.SessionId, reason: string)
-        if onSessionFenced == nil then
+        local fencedListener = onSessionFenced
+        if fencedListener == nil then
             return
         end
         local event: PersistenceTypes.FenceEvent = table.freeze({
@@ -772,7 +812,10 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
             detectedAtMonotonic = clockMonotonic(),
         })
         scheduler.spawn(function()
-            local ok, err = pcall(onSessionFenced, event)
+            local ok, err = pcall(function(): unknown
+                fencedListener(event)
+                return nil
+            end)
             if not ok then
                 log("Error", "onSessionFenced listener threw: " .. formatErrorMessage(err))
             end
@@ -1266,9 +1309,10 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
             emitFence(user.userId, op.sessionId, fenceReason)
         end
 
-        if onOperationSettled ~= nil then
+        local settledListener = onOperationSettled
+        if settledListener ~= nil then
             scheduler.spawn(function()
-                pcall(onOperationSettled, user.userId, result)
+                pcall(settledListener, user.userId, result)
             end)
         end
 
@@ -1303,21 +1347,22 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
             return
         end
 
-        local outcome = mapPersistedStateToOutcome(persistedState)
+        local stateForResult = asPersistedOpState(persistedState)
+        local outcome = mapPersistedStateToOutcome(stateForResult)
         local isFatalSessionFence = op.opKind ~= "AcquireOrInit"
             and (
-                persistedState == "FenceViolation_LockLost"
-                or persistedState == "OwnershipMismatch"
-                or persistedState == "RevisionConflict"
-                or persistedState == "SchemaUnsupportedOrCorrupt"
+                stateForResult == "FenceViolation_LockLost"
+                or stateForResult == "OwnershipMismatch"
+                or stateForResult == "RevisionConflict"
+                or stateForResult == "SchemaUnsupportedOrCorrupt"
             )
         local markUnresolved = false
         local fenceReason: string? = nil
         if isFatalSessionFence then
-            fenceReason = persistedState
+            fenceReason = stateForResult
             if
-                persistedState == "RevisionConflict"
-                or persistedState == "FenceViolation_LockLost"
+                stateForResult == "RevisionConflict"
+                or stateForResult == "FenceViolation_LockLost"
             then
                 markUnresolved = true
             end
@@ -1335,7 +1380,7 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
                 errorMessage = reason,
                 committedSnapshotGeneration = op.snapshotGeneration,
                 wasDeferredForBudget = op.wasDeferredForBudget,
-                persistedState = persistedState,
+                persistedState = stateForResult,
             }
         )
         finishActiveOp(user, op, res, markUnresolved, fenceReason)
@@ -1347,8 +1392,12 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
             op.contentionAttempt += 1
         end
         if op.cachedTransform == nil then
-            local buildOk, transformOrErr = pcall(buildTransformForOp, op)
-            if not buildOk then
+            local builtTransform: PersistenceTypes.UpdateTransformCallback? = nil
+            local buildOk, buildErr = pcall(function(): unknown
+                builtTransform = buildTransformForOp(op)
+                return nil
+            end)
+            if not buildOk or builtTransform == nil then
                 local res = makeResult(
                     false,
                     "SchemaUnsupportedOrCorrupt",
@@ -1358,14 +1407,16 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
                     op.totalAttempts,
                     {
                         runtimeMetrics = op.runtimeMetrics,
-                        errorMessage = formatErrorMessage(transformOrErr),
+                        errorMessage = if not buildOk
+                            then formatErrorMessage(buildErr)
+                            else "Transform builder returned nil.",
                         wasDeferredForBudget = op.wasDeferredForBudget,
                     }
                 )
                 finishActiveOp(user, op, res, false, nil)
                 return
             end
-            op.cachedTransform = transformOrErr
+            op.cachedTransform = builtTransform
         end
         op.transportAttempt += 1
         op.totalAttempts += 1
@@ -1380,12 +1431,13 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
             local val: unknown = nil
             local callErr: string? = nil
 
-            local pcallOk, pcallErr = pcall(function()
+            local pcallOk, pcallErr = pcall(function(): unknown
                 local adapterOk, adapterVal, _adapterMeta, adapterErr =
                     adapter.UpdateAsync(user.key, transform)
                 ok = adapterOk
                 val = adapterVal
                 callErr = adapterErr
+                return nil
             end)
             if not pcallOk then
                 ok = false
@@ -1431,7 +1483,7 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
                     )
                     finishActiveOp(user, op, res, false, nil)
                 else
-                    local failState = ver.failureState or "SchemaUnsupportedOrCorrupt"
+                    local failState = asPersistedOpState(ver.failureState)
                     local outcome = mapPersistedStateToOutcome(failState)
                     local res = makeResult(
                         false,
@@ -1448,7 +1500,11 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
                         }
                     )
                     local isFence = op.opKind ~= "AcquireOrInit"
-                    finishActiveOp(user, op, res, isFence, if isFence then failState else nil)
+                    local fenceReason: string? = nil
+                    if isFence then
+                        fenceReason = failState
+                    end
+                    finishActiveOp(user, op, res, isFence, fenceReason)
                 end
             elseif ok and val == nil then
                 -- Transform returned nil: reconcile immediately via uncached GetAsyncUncached.
@@ -1489,7 +1545,7 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
                             wasDeferredForBudget = op.wasDeferredForBudget,
                         }
                     )
-                    local fenceReason = if op.opKind ~= "AcquireOrInit"
+                    local fenceReason: string? = if op.opKind ~= "AcquireOrInit"
                         then "AmbiguousUnconfirmed"
                         else nil
                     finishActiveOp(user, op, res, true, fenceReason)
@@ -1512,11 +1568,12 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
             local persistedValue: unknown = nil
             local callErr: string? = nil
 
-            local pcallOk, pcallErr = pcall(function()
+            local pcallOk, pcallErr = pcall(function(): unknown
                 local ok, val, _meta, err = adapter.GetAsyncUncached(user.key)
                 callSucceeded = ok
                 persistedValue = val
                 callErr = err
+                return nil
             end)
             if not pcallOk then
                 callSucceeded = false
@@ -1568,7 +1625,7 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
                             wasDeferredForBudget = op.wasDeferredForBudget,
                         }
                     )
-                    local fenceReason = if op.opKind ~= "AcquireOrInit"
+                    local fenceReason: string? = if op.opKind ~= "AcquireOrInit"
                         then "AmbiguousUnconfirmed"
                         else nil
                     finishActiveOp(user, op, res, true, fenceReason)
@@ -1580,9 +1637,10 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
 
             local spec = buildOpSpec(op)
             local cls = SessionLockProtocol.ClassifyPersistedStateForOp(spec, persistedValue)
-            op.lastPersistedState = cls.state
+            local clsState = asPersistedOpState(cls.state)
+            op.lastPersistedState = clsState
 
-            if cls.state == "AlreadyCommitted_Reconciled" then
+            if clsState == "AlreadyCommitted_Reconciled" then
                 local res = makeResult(
                     true,
                     "AlreadyCommitted_Reconciled",
@@ -1602,11 +1660,11 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
                             then op.wasCrashRecovery
                             else nil,
                         wasDeferredForBudget = op.wasDeferredForBudget,
-                        persistedState = cls.state,
+                        persistedState = clsState,
                     }
                 )
                 finishActiveOp(user, op, res, false, nil)
-            elseif cls.state == "NotCommitted_StateUnchanged" then
+            elseif clsState == "NotCommitted_StateUnchanged" then
                 local remaining = computeRemainingShutdown(clockMonotonic())
                 local hasTime = remaining == nil
                     or remaining > SHUTDOWN_DISPATCH_SAFETY_FLOOR_SECONDS
@@ -1626,16 +1684,16 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
                             runtimeMetrics = op.runtimeMetrics,
                             errorMessage = cls.reason,
                             wasDeferredForBudget = op.wasDeferredForBudget,
-                            persistedState = cls.state,
+                            persistedState = clsState,
                         }
                     )
-                    local fenceReason = if op.opKind ~= "AcquireOrInit"
+                    local fenceReason: string? = if op.opKind ~= "AcquireOrInit"
                         then "AmbiguousUnconfirmed"
                         else nil
                     finishActiveOp(user, op, res, true, fenceReason)
                 end
             else
-                handleContentionRetryOrFail(user, op, cls.state, cls.reason)
+                handleContentionRetryOrFail(user, op, clsState, cls.reason)
             end
 
             pumpOnceInternal()
@@ -1693,7 +1751,8 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
 
     pumpOnceInternal = function(): number
         local now = clockMonotonic()
-        if getShutdownDeadline() ~= nil and now >= (getShutdownDeadline() :: number) then
+        local shutdownDeadline = getShutdownDeadline()
+        if shutdownDeadline ~= nil and now >= shutdownDeadline then
             expireShutdownWatchdogInternal()
             return 0
         end
@@ -1866,12 +1925,13 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
         if earliest == nil then
             return
         end
+        local wakeTarget: number = earliest
         timerScheduled = true
-        local delay = math.max(0, earliest - now)
+        local delay = math.max(0, wakeTarget - now)
         scheduler.spawn(function()
             waitFn(delay)
             timerScheduled = false
-            if clockMonotonic() < earliest then
+            if clockMonotonic() < wakeTarget then
                 return
             end
             pumpOnceInternal()
@@ -2105,7 +2165,7 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
         end
 
         local waiter = makeWaiter(snapGen)
-        user.pendingInitialCommit = {
+        local initialOp: PendingOp = {
             opKind = "InitialCommit",
             userId = request.userId,
             sessionId = sessionId,
@@ -2122,9 +2182,11 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
             enqueueOrder = allocateOrder(),
             waiters = { waiter },
         }
+        user.pendingInitialCommit = initialOp
 
-        if user.pendingRenew ~= nil then
-            appendMovedWaiters(user.pendingInitialCommit.waiters, user.pendingRenew.waiters)
+        local pendingRenew = user.pendingRenew
+        if pendingRenew ~= nil then
+            appendMovedWaiters(initialOp.waiters, pendingRenew.waiters)
             user.pendingRenew = nil
         end
 
@@ -2294,8 +2356,10 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
             end
         end
 
-        if user.pendingRenew ~= nil and user.pendingSaveSlot ~= nil then
-            appendMovedWaiters(user.pendingSaveSlot.waiters, user.pendingRenew.waiters)
+        local pendingSlot = user.pendingSaveSlot
+        local pendingRenew = user.pendingRenew
+        if pendingRenew ~= nil and pendingSlot ~= nil then
+            appendMovedWaiters(pendingSlot.waiters, pendingRenew.waiters)
             user.pendingRenew = nil
         end
 
@@ -2345,19 +2409,27 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
 
         -- Coalesce Renew into any active or pending op that already refreshes the lock.
         local subsumingOpWaiters: { Waiter }? = nil
+        local inFlight = user.inFlightOp
+        local pInit = user.pendingInitialCommit
+        local pSave = user.pendingSaveSlot
+        local pRenew = user.pendingRenew
         if
-            user.inFlightOp ~= nil
-            and (user.inFlightOp.opKind == "Save" or user.inFlightOp.opKind == "InitialCommit" or user.inFlightOp.opKind == "Renew")
-            and user.inFlightOp.sessionId == sessionId
+            inFlight ~= nil
+            and (
+                inFlight.opKind == "Save"
+                or inFlight.opKind == "InitialCommit"
+                or inFlight.opKind == "Renew"
+            )
+            and inFlight.sessionId == sessionId
         then
-            subsumingOpWaiters = user.inFlightOp.waiters
-        elseif user.pendingInitialCommit ~= nil then
-            subsumingOpWaiters = user.pendingInitialCommit.waiters
-        elseif user.pendingSaveSlot ~= nil then
-            subsumingOpWaiters = user.pendingSaveSlot.waiters
-        elseif user.pendingRenew ~= nil then
-            user.pendingRenew.urgency = maxUrgency(user.pendingRenew.urgency, request.urgency)
-            subsumingOpWaiters = user.pendingRenew.waiters
+            subsumingOpWaiters = inFlight.waiters
+        elseif pInit ~= nil then
+            subsumingOpWaiters = pInit.waiters
+        elseif pSave ~= nil then
+            subsumingOpWaiters = pSave.waiters
+        elseif pRenew ~= nil then
+            pRenew.urgency = maxUrgency(pRenew.urgency, request.urgency)
+            subsumingOpWaiters = pRenew.waiters
         end
 
         local waiter = makeWaiter(nil)
@@ -2630,34 +2702,36 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
             bounded = math.min(timeoutSeconds, PersistenceConfig.BIND_TO_CLOSE_WATCHDOG_SECONDS)
         end
         local candidateDeadline = now + bounded
-        if internalShutdownDeadline == nil or candidateDeadline < internalShutdownDeadline then
-            internalShutdownDeadline = candidateDeadline
+        local existingDeadline = internalShutdownDeadline
+        local finalDeadline: number
+        if existingDeadline == nil or candidateDeadline < existingDeadline then
+            finalDeadline = candidateDeadline
+            internalShutdownDeadline = finalDeadline
+        else
+            finalDeadline = existingDeadline
         end
 
         for _, user in users do
             -- Cancel standalone Renew operations only.
-            if user.pendingRenew ~= nil then
-                local pRenew = user.pendingRenew
+            local pRenew = user.pendingRenew
+            if pRenew ~= nil then
                 user.pendingRenew = nil
                 cancelPendingSlot(pRenew, "Cancelled for shutdown.", now, nil)
             end
             -- Reject undispatched AcquireOrInit ops.
-            if user.pendingAcquire ~= nil then
-                local pAcq = user.pendingAcquire
+            local pAcq = user.pendingAcquire
+            if pAcq ~= nil then
                 user.pendingAcquire = nil
                 user.isAcquiring = false
                 cancelPendingSlot(pAcq, "Cancelled for shutdown.", now, nil)
             end
             -- Promote any valid pending Save into a save-and-release departure op
             -- (never discard pending state; halt without new opId if unresolved).
-            if
-                not user.hasUnresolvedOp
-                and user.pendingSaveSlot ~= nil
-                and user.pendingRelease == nil
-            then
-                local existingSave = user.pendingSaveSlot
-                local inFlightIsRelease = user.inFlightOp ~= nil
-                    and user.inFlightOp.opKind == "Release"
+            local existingSave = user.pendingSaveSlot
+            local existingRel = user.pendingRelease
+            if not user.hasUnresolvedOp and existingSave ~= nil and existingRel == nil then
+                local inFlight = user.inFlightOp
+                local inFlightIsRelease = inFlight ~= nil and inFlight.opKind == "Release"
                 if not inFlightIsRelease then
                     local promoted: PendingOp = {
                         opKind = "Release",
@@ -2679,15 +2753,15 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
                     user.pendingSaveSlot = nil
                     user.pendingRelease = promoted
                 end
-            elseif user.pendingRelease ~= nil then
-                user.pendingRelease.urgency = "Urgent"
-                user.pendingRelease.reason = "ServerShutdown"
+            elseif existingRel ~= nil then
+                existingRel.urgency = "Urgent"
+                existingRel.reason = "ServerShutdown"
             end
         end
 
         pumpOnceInternal()
         scheduleWakeTimer()
-        return internalShutdownDeadline :: number
+        return finalDeadline
     end
 
     local function getUserDiagnostics(userId: number): PlayerQueueDiagnostics?
@@ -2695,18 +2769,20 @@ function PlayerSaveQueue.new(deps: QueueDependencies): PlayerSaveQueueInstance
         if user == nil then
             return nil
         end
+        local inFlight = user.inFlightOp
+        local pendingSave = user.pendingSaveSlot
         return {
             userId = user.userId,
-            hasInFlightOp = user.inFlightOp ~= nil,
-            inFlightOpKind = if user.inFlightOp ~= nil then user.inFlightOp.opKind else nil,
-            inFlightOpId = if user.inFlightOp ~= nil then user.inFlightOp.opId else nil,
-            inFlightSnapshotGeneration = if user.inFlightOp ~= nil
-                then user.inFlightOp.snapshotGeneration
+            hasInFlightOp = inFlight ~= nil,
+            inFlightOpKind = if inFlight ~= nil then inFlight.opKind else nil,
+            inFlightOpId = if inFlight ~= nil then inFlight.opId else nil,
+            inFlightSnapshotGeneration = if inFlight ~= nil
+                then inFlight.snapshotGeneration
                 else nil,
             hasPendingInitialCommit = user.pendingInitialCommit ~= nil,
-            hasPendingSave = user.pendingSaveSlot ~= nil,
-            pendingSaveGeneration = if user.pendingSaveSlot ~= nil
-                then user.pendingSaveSlot.snapshotGeneration
+            hasPendingSave = pendingSave ~= nil,
+            pendingSaveGeneration = if pendingSave ~= nil
+                then pendingSave.snapshotGeneration
                 else nil,
             hasPendingRenew = user.pendingRenew ~= nil,
             hasPendingRelease = user.pendingRelease ~= nil,
